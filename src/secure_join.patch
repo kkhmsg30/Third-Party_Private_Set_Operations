@@ -1,0 +1,524 @@
+diff --git a/secure-join/CorGenerator/Batch.h b/secure-join/CorGenerator/Batch.h
+index 1ac684d..10a5333 100644
+--- a/secure-join/CorGenerator/Batch.h
++++ b/secure-join/CorGenerator/Batch.h
+@@ -52,7 +52,7 @@ namespace secJoin
+         PRNG mPrng;
+ 
+         // true if the batch has been aborted.
+-        bool mAbort = false;;
++        std::atomic_bool mAbort = false;
+ 
+         // true if the task for this batch has been started.
+         // When a task is split between one or more requests,
+@@ -108,4 +108,4 @@ namespace secJoin
+     };
+ 
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/CorGenerator/CorGenerator.cpp b/secure-join/CorGenerator/CorGenerator.cpp
+index 9f96f6e..f63b4b8 100644
+--- a/secure-join/CorGenerator/CorGenerator.cpp
++++ b/secure-join/CorGenerator/CorGenerator.cpp
+@@ -2,6 +2,7 @@
+ #include "macoro/macros.h"
+ #include "BinOleBatch.h"
+ #include "OtBatch.h"
++#include <exception>
+ #include <map>
+ 
+ namespace secJoin
+@@ -131,6 +132,35 @@ namespace secJoin
+ 	};
+ 
+ 	macoro::task<> GenState::start(std::shared_ptr<GenState> This)
++	{
++		std::exception_ptr error;
++		try
++		{
++			co_await startImpl(This);
++		}
++		catch (...)
++		{
++			error = std::current_exception();
++		}
++
++		if (error)
++		{
++			abort();
++			if (!mSock.closed())
++			{
++				try
++				{
++					co_await mSock.close();
++				}
++				catch (...)
++				{
++				}
++			}
++			std::rethrow_exception(error);
++		}
++	}
++
++	macoro::task<> GenState::startImpl(std::shared_ptr<GenState> This)
+ 	{
+ 		//auto i = u64{};
+ 		//auto j = u64{};
+@@ -338,4 +368,4 @@ namespace secJoin
+ 	//void GenState::set(SendBase& b) { auto v = b.get(); mRecvBase.setBaseOts(v); }
+ 	//void GenState::set(RecvBase& b) { auto v = b.get(); mSendBase.setBaseOts(v, b.mChoice); }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/CorGenerator/CorGenerator.h b/secure-join/CorGenerator/CorGenerator.h
+index b6bced1..a5b2cd2 100644
+--- a/secure-join/CorGenerator/CorGenerator.h
++++ b/secure-join/CorGenerator/CorGenerator.h
+@@ -107,6 +107,7 @@ namespace secJoin
+ 
+ 		// returns a task that constructs the base OTs and assigns them to mBatches.
+ 		macoro::task<> start(std::shared_ptr<GenState> This);
++		macoro::task<> startImpl(std::shared_ptr<GenState> This);
+ 
+ 		std::array<std::shared_ptr<Batch>, 2> mOtBatch, mOleBatch, mF4BitOtBatch, mTritOtBatch;
+ 		std::vector<std::shared_ptr<Batch>> mBatches;
+@@ -135,16 +136,22 @@ namespace secJoin
+ 
+ 		void abort()
+ 		{
+-			u64 idx = mBatchStartIdx;
+-			while (idx < mBatches.size())
++			// Event::set() resumes waiters synchronously. Keep every batch alive
++			// across those callbacks because startImpl() may clear mBatches while
++			// this function is still signalling the remaining entries.
++			auto batches = mBatches;
++			mBatchStartIdx.store(batches.size());
++			for (auto& batch : batches)
+ 			{
+-
+-				bool s = mBatchStartIdx.compare_exchange_strong(idx, idx + 1);
+-				if (s)
++				if (batch)
++					batch->mAbort.store(true);
++			}
++			for (auto& batch : batches)
++			{
++				if (batch)
+ 				{
+-					mBatches[idx]->mAbort = true;
+-					mBatches[idx]->mStart.set();
+-					++idx;
++					batch->mStart.set();
++					batch->mCorReady.set();
+ 				}
+ 			}
+ 		}
+@@ -238,4 +245,4 @@ namespace secJoin
+ 	using OtSendRequest = Request<OtSend>;
+ 	using BinOleRequest = Request<BinOle>;
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/CorGenerator/F4BitOtBatch.cpp b/secure-join/CorGenerator/F4BitOtBatch.cpp
+index c79be6e..a746059 100644
+--- a/secure-join/CorGenerator/F4BitOtBatch.cpp
++++ b/secure-join/CorGenerator/F4BitOtBatch.cpp
+@@ -446,9 +446,10 @@ namespace secJoin
+ 	void F4BitOtBatch::RecvBatch::compressRecver(
+ 		span<oc::block> A)
+ 	{
+-		mOts.resize(A.size());
+-		mChoiceLsb.resize(A.size());
+-		mChoiceMsb.resize(A.size());
++		const auto packedSize = oc::divCeil(A.size(), 128);
++		mOts.resize(packedSize);
++		mChoiceLsb.resize(packedSize);
++		mChoiceMsb.resize(packedSize);
+ 		auto aIter16 = (u16*)mOts.data();
+ 		auto lsbIter8 = (u8*)mChoiceLsb.data();
+ 		auto msbIter8 = (u8*)mChoiceMsb.data();
+@@ -585,8 +586,9 @@ namespace secJoin
+ 	void F4BitOtBatch::SendBatch::compressSender(
+ 		span<oc::block> B)
+ 	{
++		const auto packedSize = oc::divCeil(B.size(), 128);
+ 		for (u64 i = 0; i < 4; ++i)
+-			mOts[i].resize(B.size());
++			mOts[i].resize(packedSize);
+ 
+ 		std::array<u16*, 4> iters
+ 		{
+@@ -723,4 +725,4 @@ namespace secJoin
+ 	}
+ 
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/CorGenerator/Request.h b/secure-join/CorGenerator/Request.h
+index 45f9808..21f2525 100644
+--- a/secure-join/CorGenerator/Request.h
++++ b/secure-join/CorGenerator/Request.h
+@@ -76,6 +76,9 @@ namespace secJoin
+             auto batch = &mReqState->mBatches_[mReqState->mNextBatchIdx++];
+             co_await batch->mBatch->mCorReady;
+ 
++            if (batch->mBatch->mAbort.load())
++                throw std::runtime_error("correlation generation was aborted. " LOCATION);
++
+             batch->mBatch->getCor(&d, batch->mBegin, batch->mSize);
+             d.mBatch = std::move(batch->mBatch);
+         }
+@@ -98,4 +101,4 @@ namespace secJoin
+             mReqState = {};
+         }
+     };
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/Perm/AltModComposedPerm.cpp b/secure-join/Perm/AltModComposedPerm.cpp
+index 7b91dd3..229c017 100644
+--- a/secure-join/Perm/AltModComposedPerm.cpp
++++ b/secure-join/Perm/AltModComposedPerm.cpp
+@@ -1,7 +1,41 @@
+ #include "AltModComposedPerm.h"
+ 
++#include <exception>
++
+ namespace secJoin
+ {
++    namespace
++    {
++        macoro::task<> closeOnException(
++            macoro::task<> child,
++            coproto::Socket& socket)
++        {
++            std::exception_ptr error;
++            try
++            {
++                co_await std::move(child);
++            }
++            catch (...)
++            {
++                error = std::current_exception();
++            }
++
++            if (error)
++            {
++                if (!socket.closed())
++                {
++                    try
++                    {
++                        co_await socket.close();
++                    }
++                    catch (...)
++                    {
++                    }
++                }
++                std::rethrow_exception(error);
++            }
++        }
++    }
+ 
+     void AltModComposedPerm::preprocess()
+     {
+@@ -17,6 +51,7 @@ namespace secJoin
+     {
+         if (mPermSender.mPrfRecver.mInputSize == 0)
+             throw RTE_LOC;
++        preprocess();
+         auto prng = PRNG(prng_.get<oc::block>());
+         auto chl2 = coproto::Socket{ };
+         auto prng2 = prng_.fork();
+@@ -41,7 +76,11 @@ namespace secJoin
+             t1 = mPermSender.generate(std::move(perm), prng, chl2, dst.mPermSender);
+         }
+ 
+-        co_await macoro::when_all_ready(std::move(t0), std::move(t1));
++        auto results = co_await macoro::when_all_ready(
++            closeOnException(std::move(t0), chl),
++            closeOnException(std::move(t1), chl2));
++        std::get<0>(results).result();
++        std::get<1>(results).result();
+ 
+     }
+ }
+diff --git a/secure-join/Perm/Permutation.h b/secure-join/Perm/Permutation.h
+index bd2d309..2628ffd 100644
+--- a/secure-join/Perm/Permutation.h
++++ b/secure-join/Perm/Permutation.h
+@@ -59,7 +59,12 @@ namespace secJoin
+ 			assert(n < ~u32(0));
+ 			for (u64 i = 0; i < size(); i++)
+ 			{
+-				auto idx = (prng.get<u32>() % (size() - i)) + i;
++				const auto remaining = static_cast<u32>(size() - i);
++				const auto threshold = (u32 { 0 } - remaining) % remaining;
++				auto sample = prng.get<u32>();
++				while (sample < threshold)
++					sample = prng.get<u32>();
++				auto idx = (sample % remaining) + i;
+ 				std::swap(mPi[i], mPi[idx]);
+ 			}
+ 		}
+@@ -319,4 +324,4 @@ namespace secJoin
+ 		return o;
+ 	}
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/Prf/AltModPrfProto.cpp b/secure-join/Prf/AltModPrfProto.cpp
+index 78f9790..0233aad 100644
+--- a/secure-join/Prf/AltModPrfProto.cpp
++++ b/secure-join/Prf/AltModPrfProto.cpp
+@@ -1031,9 +1031,6 @@ namespace secJoin
+ 			std::terminate();
+ 		}
+ 
+-		auto ots = std::vector<F4BitOtRecv>{};
+-		ots.reserve(mMod2F4Req.batchCount());
+-
+ 		// the format of u is that it should have AltModWPrf::MidSize rows.
+ 		auto rows = u0.rows();
+ 
+@@ -1048,110 +1045,45 @@ namespace secJoin
+ 
+ 		auto u0Iter = u0.data();
+ 		auto u1Iter = u1.data();
+-		auto derand = (block*)nullptr;
+-		auto derandEnd = (block*)nullptr;
+-		auto lsbIter = (block*)nullptr;
+-		auto msbIter = (block*)nullptr;
++		auto outIter = out.data();
+ 		auto buff = oc::AlignedUnVector<block>{};
+-		for (auto i = 0ull; i < rows; ++i)
++		while (remaining)
+ 		{
+-			for (auto j = 0ull; j < cols;)
+-			{
+-				if (derandEnd == derand)
+-				{
+-					ots.emplace_back();
+-					co_await(mMod2F4Req.get(ots.back()));
+-					lsbIter = ots.back().mChoiceLsb.data();
+-					msbIter = ots.back().mChoiceMsb.data();
+-
+-					buff.resize(std::min<u64>(ots.back().mChoiceLsb.size(), remaining) * 2);
+-					remaining -= buff.size() / 2;
+-					derand = buff.data();
+-					derandEnd = derand + buff.size();
+-				}
+-
+-				auto step = std::min<u64>(cols - j, (derandEnd - derand) / 2);
+-				auto end = step + j;
+-
+-				for (; j < end; ++j)
+-				{
+-					assert(u0Iter == &u0(i, j));
+-					assert(u1Iter == &u1(i, j));
+-					derand[0] = *u0Iter++ ^ *lsbIter++;
+-					derand[1] = *u1Iter++ ^ *msbIter++;
+-
+-					derand += 2;
+-				}
++			auto ots = F4BitOtRecv{};
++			co_await(mMod2F4Req.get(ots));
++			auto step = std::min<u64>(ots.mOts.size(), remaining);
++			if (step == 0 || ots.mChoiceLsb.size() < step || ots.mChoiceMsb.size() < step)
++				throw RTE_LOC;
+ 
+-				if (derandEnd == derand)
+-				{
+-					co_await(sock.send(std::move(buff)));
+-				}
++			buff.resize(step * 2);
++			for (auto i = 0ull; i < step; ++i)
++			{
++				assert((u0Iter[i] & u1Iter[i]) == oc::ZeroBlock);
++				buff[2 * i] = u0Iter[i] ^ ots.mChoiceLsb[i];
++				buff[2 * i + 1] = u1Iter[i] ^ ots.mChoiceMsb[i];
+ 			}
+-		}
+-
+-		assert(buff.size() == 0);
++			co_await(sock.send(std::move(buff)));
+ 
+-		auto tIter = ots.begin();
+-		auto outIter = out.data();
+-		auto otIter = (block*)nullptr;
+-		u0Iter = u0.data();
+-		u1Iter = u1.data();
+-		derand = nullptr;
+-		derandEnd = nullptr;
+-		remaining = rows * cols;
+-		for (auto i = 0ull; i < rows; ++i)
+-		{
+-			for (auto j = 0ull; j < cols; )
++			buff.resize(step * 2);
++			co_await(sock.recv(buff));
++			for (auto i = 0ull; i < step; ++i)
+ 			{
+-
+-				if (derand == derandEnd)
+-				{
+-					otIter = tIter->mOts.data();
+-					buff.resize(std::min<u64>(tIter->mOts.size(), remaining) * 2);
+-					remaining -= buff.size() / 2;
+-					co_await(sock.recv(buff));
+-
+-					derand = buff.data();
+-					derandEnd = derand + buff.size();
+-					++tIter;
+-				}
+-
+-				auto step = std::min<u64>(cols - j, (derandEnd - derand) / 2);
+-				auto end = step + j;
+-
+-				for (; j < end; ++j)
+-				{
+-
+-					assert((u0(i, j) & u1(i, j)) == oc::ZeroBlock);
+-					assert(u0Iter == &u0(i, j));
+-					assert(u1Iter == &u1(i, j));
+-					assert(derand + 1 < derandEnd);
+-					assert(outIter == &out(i, j));
+-					assert(otIter < (tIter[-1].mOts.data() + tIter[-1].mOts.size()));
+-
+-					// if u = 0, w = hi0
+-					// if u = 1, w = hi1 + t1
+-					// if u = 2, w = m2 + t2
+-					block w =
+-						(*u0Iter++ & derand[0]) ^ // t1
+-						(*u1Iter++ & derand[1]) ^ // t2
+-						*otIter++;// m_u
+-
+-					//if (mDebug)// && i == mPrintI && (j == (mPrintJ / 128)))
+-					//{
+-					//    auto mPrintJ = 0;
+-					//    auto bitIdx = mPrintJ % 128;
+-					//    std::cout << j << " u " << bit(u1(i, j), bitIdx) << bit(u0(i, j), bitIdx) << std::endl;
+-					//    std::cout << j << " t  _ " << bit(derand[0], bitIdx) << " " << bit(derand[1], bitIdx) << std::endl;
+-					//    std::cout << j << " w  " << bit(w, bitIdx) << std::endl;
+-					//}
+-
+-					*outIter++ = w;
+-					derand += 2;
+-
+-				}
++				// if u = 0, w = m0
++				// if u = 1, w = m1 + t1
++				// if u = 2, w = m2 + t2
++				*outIter++ =
++					(u0Iter[i] & buff[2 * i]) ^
++					(u1Iter[i] & buff[2 * i + 1]) ^
++					ots.mOts[i];
+ 			}
++
++			u0Iter += step;
++			u1Iter += step;
++			remaining -= step;
+ 		}
++
++		assert(u0Iter == u0.data() + rows * cols);
++		assert(u1Iter == u1.data() + rows * cols);
++		assert(outIter == out.data() + rows * cols);
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/secure-join/Prf/AltModPrfProto.h b/secure-join/Prf/AltModPrfProto.h
+index 388e020..d62405f 100644
+--- a/secure-join/Prf/AltModPrfProto.h
++++ b/secure-join/Prf/AltModPrfProto.h
+@@ -3,6 +3,11 @@
+ #include "secure-join/Defines.h"
+ #include "secure-join/CorGenerator/CorGenerator.h"
+ 
++// The F4 receiver consumes every correlation batch in request/response order.
++// Downstream integrations may use this marker before enabling multi-batch
++// requests on rendezvous transports such as coproto::LocalAsyncSocket.
++#define SECJOIN_INTERLEAVED_F4_MULTIBATCH 1
++
+ #include "cryptoTools/Common/BitIterator.h"
+ #include <bitset>
+ #include "libOTe/Tools/Tools.h"
+diff --git a/tests/AltModPerm_Test.cpp b/tests/AltModPerm_Test.cpp
+index 2534b56..55deec7 100644
+--- a/tests/AltModPerm_Test.cpp
++++ b/tests/AltModPerm_Test.cpp
+@@ -62,6 +62,7 @@ void AltModComposedPerm_setup_test(const oc::CLP& cmd)
+     u64 bytesPerRow = cmd.getOr("m", 19);
+     bool mock = cmd.getOr("mock", 1);
+     bool debug = cmd.isSet("debug");
++    bool badPerm = cmd.isSet("badPerm");
+ 
+     AltModComposedPerm comPerm0, comPerm1;
+     auto sock = coproto::LocalAsyncSocket::makePair();
+@@ -79,6 +80,8 @@ void AltModComposedPerm_setup_test(const oc::CLP& cmd)
+     ComposedPerm cp0, cp1;
+     Perm p0(n, prng), p1(n, prng);
+     auto p = p1.compose(p0);
++    if (badPerm)
++        p0.mPi.pop_back();
+ 
+     auto r = macoro::sync_wait(macoro::when_all_ready(
+         cor0.start(),
+@@ -87,10 +90,22 @@ void AltModComposedPerm_setup_test(const oc::CLP& cmd)
+         comPerm1.generate(sock[1], prng, p1, cp1)
+     ));
+ 
+-    std::get<0>(r).result();
+-    std::get<1>(r).result();
+-    std::get<2>(r).result();
+-    std::get<3>(r).result();
++    try
++    {
++        std::get<0>(r).result();
++        std::get<1>(r).result();
++        std::get<2>(r).result();
++        std::get<3>(r).result();
++    }
++    catch (...)
++    {
++        if (badPerm)
++            return;
++        throw;
++    }
++
++    if (badPerm)
++        throw std::runtime_error("invalid composed permutation did not propagate an exception");
+ 
+     validate(p, cp0, cp1);
+ }
+diff --git a/thirdparty/getLibOTe.cmake b/thirdparty/getLibOTe.cmake
+index b7e2ab5..c6ebef2 100644
+--- a/thirdparty/getLibOTe.cmake
++++ b/thirdparty/getLibOTe.cmake
+@@ -2,7 +2,7 @@
+ set(USER_NAME           )      
+ set(TOKEN               )      
+ set(GIT_REPOSITORY      "https://github.com/osu-crypto/libOTe.git")
+-set(GIT_TAG             "657f6da90bff5774a2d01c824e997572d5e8ba00")
++set(GIT_TAG             "d21bc4d7aae941e276b92615252fd1760c902890")
+ 
+ set(DEP_NAME            libOTe)          
+ set(CLONE_DIR "${SECUREJOIN_THIRDPARTY_CLONE_DIR}/${DEP_NAME}")
+diff --git a/cmake/install.cmake b/cmake/install.cmake
+--- a/cmake/install.cmake
++++ b/cmake/install.cmake
+@@ -48,8 +48,8 @@
+ 
+ # install headers
+ install(
+-    DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../secureJoin"
+-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/"
++    DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../secure-join"
++    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/secureJoin"
+     FILES_MATCHING PATTERN "*.h")
+ 
+ 

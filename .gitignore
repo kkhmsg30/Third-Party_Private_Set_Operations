@@ -1,0 +1,24 @@
+# Local manuscript/reference files; keep docs untouched on disk.
+/docs/
+# Local build/experiment helpers; Docker builds directly from the Dockerfile.
+/scripts/
+
+# Build trees, downloaded dependencies and experiment output.
+/build/
+/build-*/
+/cmake-build-*/
+/CMakeUserPresets.json
+/compile_commands.json
+*.profraw
+*.profdata
+*.log
+__pycache__/
+*.py[cod]
+
+# Local editor and environment settings.
+/.idea/
+/.vscode/
+.DS_Store
+.env
+.env.*
+!.env.example
